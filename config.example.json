@@ -1,0 +1,21 @@
+{
+  "discord": {
+    "bot_token": "VOTRE_TOKEN_DE_BOT",
+    "channel_id": "123456789012345678",
+    "test_channel_id": ""
+  },
+  "poll_interval_minutes": 15,
+  "send_existing_on_first_run": false,
+  "request_timeout_seconds": 20,
+  "embed_color": "#00E054",
+  "feeds": [
+    {
+      "name": "Letterboxd",
+      "person": "Blabla",
+      "url": "https://letterboxd.com/blabla/rss/",
+      "enabled": true
+    }
+  ],
+  "state_file": "state.json",
+  "log_file": "bot.log"
+}

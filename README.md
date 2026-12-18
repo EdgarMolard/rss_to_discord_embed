@@ -1,0 +1,131 @@
+# Veille RSS → Discord
+
+Petit programme en ligne de commande qui :
+
+- récupère une liste de flux **RSS 2.0 / Atom** configurables (ex. `https://letterboxd.com/esp_edgar/rss/`) ;
+- les interroge à intervalle régulier configurable ;
+- compare les éléments à la dernière capture (`state.json`) ;
+- envoie **uniquement les nouveautés** dans un channel Discord via un bot ;
+- associe chaque flux à une personne (`person`, ex. `Edgar`) affichée dans les embeds ;
+- affiche les affiches en grand et met les notes/avis en valeur (Markdown Discord) ;
+- propose un menu console avec une **capture à la demande** et un **mode test** pour renvoyer des éléments déjà vus sans modifier l'état.
+
+## Prérequis
+
+- Python 3.10 ou plus récent.
+- Le paquet `requests` (déjà présent sur cette machine ; sinon `pip install -r requirements.txt`).
+- Un bot Discord avec accès au channel cible.
+
+Aucun autre paquet n'est nécessaire : le parsing RSS/Atom utilise la bibliothèque standard, et l'envoi passe directement par l'API REST de Discord (pas de passerelle temps réel, le bot n'a pas besoin de rester « en ligne »).
+
+## 1. Créer le bot Discord
+
+1. Ouvrir <https://discord.com/developers/applications> et créer une application.
+2. Dans **Bot**, réinitialiser/copier le **token** (à garder secret, ne jamais le partager ni le committer).
+3. Dans **OAuth2 → URL Generator**, cocher `bot`, puis la permission **Send Messages** (et **Embed Links**). Inviter le bot sur le serveur avec l'URL générée.
+4. Récupérer l'**ID du channel** cible : dans Discord, activer le mode développeur (Paramètres → Avancé), puis clic droit sur le channel → « Copier l'identifiant ».
+
+Le token et l'ID peuvent aussi être fournis par variables d'environnement, prioritaires sur `config.json` :
+
+```bash
+export DISCORD_BOT_TOKEN="..."
+export DISCORD_CHANNEL_ID="..."
+```
+
+## 2. Configuration
+
+Au premier lancement, `config.json` est créé automatiquement à partir de valeurs par défaut (celles de `config.example.json`, sans token). Voir aussi `config.example.json`.
+
+| Clé | Rôle |
+| --- | --- |
+| `discord.bot_token` | Token du bot |
+| `discord.channel_id` | ID du channel de destination |
+| `discord.test_channel_id` | Channel optionnel pour les aperçus/test ; vide = channel principal |
+| `poll_interval_minutes` | Intervalle entre deux captures (minutes, accepte les décimales, min. 0.1) |
+| `send_existing_on_first_run` | Si `false` (défaut), la première capture sert de référence : les éléments existants sont enregistrés mais pas envoyés |
+| `request_timeout_seconds` | Délai maximum d'une requête HTTP |
+| `embed_color` | Couleur des embeds Discord (`#RRGGBB`) |
+| `feeds` | Liste des flux : `name`, `person` (pseudo/prénom affiché comme auteur), `url`, `enabled` |
+| `state_file` | Fichier d'état mémorisant les éléments déjà vus |
+| `log_file` | Journal (laisser vide pour désactiver le fichier) |
+
+Le token et les données d'état sont écrits avec des permissions `600`. Le fichier `config.json` contient le token : ne le partagez pas.
+
+## 3. Utilisation
+
+Lancement du menu console :
+
+```bash
+python3 rss_discord_bot.py
+```
+
+Menu :
+
+1. **Capturer les flux maintenant** — lance une capture immédiate (utile pour tester ou à la demande).
+2. **Démarrer la surveillance automatique** — capture à intervalle régulier ; `Ctrl+C` pour revenir au menu.
+3. **Gérer les flux RSS** — ajouter (avec la personne associée), supprimer, activer/désactiver un flux.
+4. **Configurer Discord** — token, ID du channel, ID d'un channel de test optionnel, message de test.
+5. **Modifier l'intervalle** — en minutes.
+6. **Afficher l'état des captures** — dernière vérification, erreur éventuelle, nombre d'éléments vus.
+7. **Envoyer un message de test Discord**.
+8. **Tester l'apparence des embeds** — renvoie les N éléments les plus récents par flux (défaut 3), **sans toucher à `state.json`** : les éléments déjà vus peuvent donc être réaffichés sans perturber la veille normale.
+
+Options sans menu (pratiques pour `cron` ou `systemd`) :
+
+```bash
+# Une capture unique (baseline la première fois, puis envoi des nouveautés)
+python3 rss_discord_bot.py --once
+
+# Surveillance en continu
+python3 rss_discord_bot.py --daemon
+
+# Gérer les flux / vérifier la configuration
+python3 rss_discord_bot.py --list-feeds
+python3 rss_discord_bot.py --add-feed "Nom du flux" "https://exemple.com/rss" "Prénom"
+
+# Mode test : renvoyer les 3 derniers éléments de chaque flux (ou N)
+python3 rss_discord_bot.py --preview
+python3 rss_discord_bot.py --preview 5
+
+# Envoyer un simple message de test Discord
+python3 rss_discord_bot.py --test-discord
+
+# Spécifier un autre fichier de configuration
+python3 rss_discord_bot.py --config /chemin/config.json --once
+```
+
+Exemple de tâche cron toutes les 15 minutes :
+
+```cron
+*/15 * * * * cd /home/toxi/rss-discord-bot && /usr/bin/python3 rss_discord_bot.py --once >> cron.log 2>&1
+```
+
+## Apparence des embeds
+
+- **Auteur** : la personne associée au flux (`person`, ex. `Edgar`).
+- **Titre** : le film et l'année (pour les titres Letterboxd du type `Film, 2024 - ★★★★`), cliquable vers l'élément.
+- **Description** : la note en très grand (`# ★★★★`) et l'avis en plus grand (`##` / `###`), avec échappement du Markdown saisi dans l'avis.
+- **Image** : l'affiche est envoyée dans `image` (grande image pleine largeur de l'embed) et non plus en `thumbnail` (petite vignette).
+- **Pied de page** : nom du flux + date de publication.
+- Les flux hors format Letterboxd gardent leur titre d'origine et leur résumé en grand.
+
+## Mode test
+
+Le mode test (`--preview [N]` ou menu 8) ne lit ni ne modifie `state.json` : il récupère les N éléments les plus récents de chaque flux actif et les envoie avec exactement le même rendu que la veille normale. Si `discord.test_channel_id` est renseigné, l'aperçu part dans ce channel ; sinon dans le channel principal.
+
+## Fonctionnement
+
+- Chaque élément est identifié par son `guid`/`id` (ou son lien, ou un hachage de son contenu), et mémorisé par flux dans `state.json` (dans la limite des 1000 derniers identifiants par flux).
+- Lors de la capture :
+  - premier passage : les éléments présents deviennent la référence (aucun envoi par défaut) ;
+  - passages suivants : seuls les éléments inconnus sont envoyés, du plus ancien au plus récent, sous forme d'embeds (titre, lien, résumé, image d'illustration si présente, date de publication) ;
+  - si l'envoi Discord échoue (token/channel absent, panne réseau, limite de débit), les éléments ne sont **pas** marqués comme vus et seront retentés à la capture suivante ;
+  - en cas d'erreur de récupération d'un flux, l'erreur est journalisée et les autres flux continuent.
+- Les messages sont envoyés par lots (10 embeds max, ~5500 caractères max par message) et les réponses HTTP 429 (`retry_after`) sont gérées avec réessai.
+
+## Limites connues
+
+- Formats supportés : RSS 2.0 (`<channel>`) et Atom (`<feed>`). Les flux RDF/RSS 1.0 ne sont pas reconnus.
+- La comparaison repose sur les identifiants fournis par le flux ; un flux qui change d'`id` à chaque passage renverra des doublons.
+- Le programme est séquentiel : chaque flux est récupéré l'un après l'autre.
+- Le bot ne lit pas les messages (pas de passerelle), il ne fait qu'envoyer.

@@ -1,0 +1,12 @@
+# Configuration locale (contient le token du bot et les IDs Discord)
+config.json
+
+# État et journaux d'exécution
+state.json
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
