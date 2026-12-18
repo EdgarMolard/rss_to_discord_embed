@@ -56,7 +56,7 @@ COMMAND_HELP = (
     "`personne` est le pseudo/prénom affiché en auteur des embeds "
     "(par défaut : pseudo Letterboxd ou domaine) ; `nom` est le nom du flux "
     "(par défaut : `Letterboxd` pour une URL Letterboxd, sinon le domaine).\n"
-    "Exemple : `!rss add https://letterboxd.com/marypatoe/rss/ Mary`\n"
+    "Exemple : `!rss add https://letterboxd.com/pseudo/rss/ Prénom`\n"
     "\n"
     "`!rss remove <numéro|url|personne>`\n"
     "Supprime un flux par son numéro de la liste, son URL exacte, ou son nom/sa personne s'il est unique.\n"

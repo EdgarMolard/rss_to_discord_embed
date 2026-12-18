@@ -2,7 +2,7 @@
 
 Petit programme en ligne de commande qui :
 
-- récupère une liste de flux **RSS 2.0 / Atom** configurables (ex. `https://letterboxd.com/esp_edgar/rss/`) ;
+- récupère une liste de flux **RSS 2.0 / Atom** configurables (ex. `https://letterboxd.com/pseudo/rss/`) ;
 - les interroge à intervalle régulier configurable ;
 - compare les éléments à la dernière capture (`state.json`) ;
 - envoie **uniquement les nouveautés** dans un channel Discord via un bot ;
