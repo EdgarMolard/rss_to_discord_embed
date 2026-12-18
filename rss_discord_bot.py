@@ -18,6 +18,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -62,10 +63,18 @@ COMMAND_HELP = (
     "Supprime un flux par son numéro de la liste, son URL exacte, ou son nom/sa personne s'il est unique.\n"
     "Exemple : `!rss remove 2`\n"
     "\n"
+    "`!rss capture`\n"
+    "Force une capture immédiate de tous les flux actifs : seuls les nouveaux éléments sont envoyés, comme pour une capture automatique. Le compte à rebours de la prochaine capture est relancé.\n"
+    "Exemple : `!rss capture`\n"
+    "\n"
+    "`!rss interval [minutes]`\n"
+    "Sans argument, affiche l'intervalle actuel entre deux captures. Avec un nombre de minutes (décimal accepté, minimum 0.1), modifie l'intervalle et l'enregistre ; la nouvelle valeur s'applique immédiatement.\n"
+    "Exemple : `!rss interval 10`\n"
+    "\n"
     "`!rss help`\n"
     "Affiche cette aide.\n"
     "\n"
-    "Alias français acceptés : `liste`, `ajouter`, `supprimer`, `aide`."
+    "Alias français acceptés : `liste`, `ajouter`, `supprimer`, `capturer`, `intervalle`, `aide`."
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -902,6 +911,9 @@ def handle_rss_command(
     config: dict[str, Any],
     config_path: Path,
     state: dict[str, Any] | None = None,
+    notifier: DiscordNotifier | None = None,
+    state_path: Path | None = None,
+    control: dict[str, Any] | None = None,
 ) -> str:
     """Traite une commande !rss et renvoie le texte de réponse (vide = rien)."""
     try:
@@ -982,10 +994,61 @@ def handle_rss_command(
             f"{removed['url']}"
         )
 
+    if action in ("capture", "capturer", "check", "now", "scan", "run"):
+        if state_path is None:
+            state_path = resolve_path(
+                config.get("state_file", "state.json"), config_path
+            )
+        if state is None:
+            state = load_state(state_path)
+        if notifier is None:
+            notifier = make_notifier(config)
+        if not notifier.configured:
+            return "Impossible de lancer la capture : Discord n'est pas configuré."
+        log.info("Capture instantanée demandée via Discord.")
+        sent, errors = capture_once(config, state, state_path, notifier)
+        if control is not None:
+            control["capture_done"] = True
+            control["capture_monotonic"] = time.monotonic()
+        if errors:
+            return (
+                f"Capture instantanée terminée : {sent} nouvel(s) élément(s) envoyé(s), "
+                f"{errors} flux en erreur."
+            )
+        return f"Capture instantanée terminée : {sent} nouvel(s) élément(s) envoyé(s)."
+
+    if action in ("interval", "intervalle", "delay", "frequence", "frequency"):
+        current = float(config.get("poll_interval_minutes", 15))
+        if not args:
+            return (
+                f"Intervalle actuel entre deux captures : {current:g} min.\n"
+                "Usage : `!rss interval <minutes>` (ex. `!rss interval 10`)"
+            )
+        try:
+            value = float(args[0].replace(",", "."))
+        except ValueError:
+            return "Intervalle invalide : nombre de minutes attendu (ex. `10` ou `2.5`)."
+        if not math.isfinite(value) or value < 0.1:
+            return (
+                "Intervalle invalide : la valeur doit être un nombre fini "
+                "supérieur ou égal à 0.1 minute."
+            )
+        config["poll_interval_minutes"] = value
+        save_config(config_path, config)
+        log.info("Intervalle de capture modifié via Discord : %g min.", value)
+        return (
+            f"Intervalle de capture modifié : {value:g} min. "
+            "La prochaine capture automatique est reprogrammée en conséquence."
+        )
+
     return "Commande inconnue.\n\n" + COMMAND_HELP
 
 
-def poll_commands(config_path: Path, notifier: DiscordNotifier | None = None) -> int:
+def poll_commands(
+    config_path: Path,
+    notifier: DiscordNotifier | None = None,
+    control: dict[str, Any] | None = None,
+) -> int:
     """Lit les nouveaux messages du channel et exécute les commandes !rss.
 
     Le curseur `state["discord"]["last_command_message_id"]` évite de traiter
@@ -1051,7 +1114,15 @@ def poll_commands(config_path: Path, notifier: DiscordNotifier | None = None) ->
                 author.get("username") or author_id,
                 content,
             )
-            reply = handle_rss_command(content, config, config_path, state)
+            reply = handle_rss_command(
+                content,
+                config,
+                config_path,
+                state,
+                notifier=notifier,
+                state_path=state_path,
+                control=control,
+            )
             if reply:
                 notifier.send_message(reply)
                 handled += 1
@@ -1209,6 +1280,7 @@ def watch_loop(config_path: Path) -> None:
             state = load_state(state_path)
             notifier = make_notifier(config)
             capture_once(config, state, state_path, notifier)
+            last_capture = time.monotonic()
 
             interval = max(float(config.get("poll_interval_minutes", 15)), 0.1)
             next_run = datetime.now().astimezone() + timedelta(minutes=interval)
@@ -1224,16 +1296,45 @@ def watch_loop(config_path: Path) -> None:
                 if commands_enabled
                 else "",
             )
-            deadline = time.monotonic() + interval * 60
             while True:
-                remaining = deadline - time.monotonic()
+                remaining = last_capture + interval * 60 - time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(poll_seconds, remaining))
+                control: dict[str, Any] = {}
                 try:
-                    poll_commands(config_path)
+                    poll_commands(config_path, control=control)
                 except Exception:  # ne jamais interrompre la surveillance
                     log.exception("Erreur pendant le traitement des commandes Discord.")
+                if control.get("capture_done"):
+                    last_capture = float(
+                        control.get("capture_monotonic", time.monotonic())
+                    )
+                    next_remaining = max(
+                        0.0, last_capture + interval * 60 - time.monotonic()
+                    )
+                    next_at = datetime.now().astimezone() + timedelta(
+                        seconds=next_remaining
+                    )
+                    log.info(
+                        "Prochaine capture automatique à %s (dans %.1f min).",
+                        next_at.strftime("%H:%M:%S"),
+                        next_remaining / 60.0,
+                    )
+                updated = load_config(config_path)
+                new_interval = max(
+                    float(updated.get("poll_interval_minutes", 15)), 0.1
+                )
+                if new_interval != interval:
+                    interval = new_interval
+                    next_at = datetime.now().astimezone() + timedelta(
+                        seconds=max(0.0, last_capture + interval * 60 - time.monotonic())
+                    )
+                    log.info(
+                        "Intervalle de capture modifié : %g min ; prochaine capture à %s.",
+                        interval,
+                        next_at.strftime("%H:%M:%S"),
+                    )
     except KeyboardInterrupt:
         print("\nSurveillance arrêtée.")
     finally:

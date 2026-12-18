@@ -121,6 +121,8 @@ En mode surveillance (`--daemon` ou menu 2), le bot se connecte au Gateway Disco
 !rss list
 !rss add <url> [personne] [nom]
 !rss remove <numéro|url|personne>
+!rss capture
+!rss interval [minutes]
 !rss help
 ```
 
@@ -128,7 +130,9 @@ En mode surveillance (`--daemon` ou menu 2), le bot se connecte au Gateway Disco
 - `!rss list` affiche les flux numérotés avec leur nom, la personne associée, l'état actif/inactif et l'URL.
 - `!rss add` vérifie d'abord que l'URL est un flux RSS/Atom valide avant de l'ajouter. Sans personne, le pseudo Letterboxd (ou le domaine) est utilisé ; sans nom, `Letterboxd` pour une URL Letterboxd, sinon le domaine. Le nouveau flux est pris en compte à la capture suivante.
 - `!rss remove` accepte le numéro affiché par `!rss list`, l'URL exacte, ou le nom/la personne s'il est unique.
-- Les commandes sont aussi disponibles en français (`liste`, `ajouter`, `supprimer`, `aide`).
+- `!rss capture` force une capture immédiate de tous les flux actifs (mêmes règles que la capture automatique : seuls les nouveaux éléments sont envoyés) et relance le compte à rebours de la prochaine capture.
+- `!rss interval` sans argument affiche l'intervalle actuel ; avec un nombre de minutes (décimal accepté, minimum `0.1`), modifie `poll_interval_minutes`, l'enregistre dans `config.json` et reprogramme immédiatement la prochaine capture.
+- Les commandes sont aussi disponibles en français (`liste`, `ajouter`, `supprimer`, `capturer`, `intervalle`, `aide`).
 - Le bot a besoin des permissions **View Channel** et **Read Message History** dans le channel pour lire les commandes, en plus de **Send Messages** pour répondre.
 - Lecture ponctuelle sans lancer la surveillance : `python3 rss_discord_bot.py --poll-commands`.
 - Le premier passage après démarrage initialise un curseur sur le dernier message du channel : l'historique n'est pas rejoué. Chaque message n'est traité qu'une fois.
@@ -153,4 +157,4 @@ Le mode test (`--preview [N]` ou menu 8) ne lit ni ne modifie `state.json` : il 
 - Formats supportés : RSS 2.0 (`<channel>`) et Atom (`<feed>`). Les flux RDF/RSS 1.0 ne sont pas reconnus.
 - La comparaison repose sur les identifiants fournis par le flux ; un flux qui change d'`id` à chaque passage renverra des doublons.
 - Le programme est séquentiel : chaque flux est récupéré l'un après l'autre.
-- Le bot ne lit pas les messages (pas de passerelle), il ne fait qu'envoyer.
+- Le bot lit les commandes `!rss` du channel par polling REST (toutes les `command_poll_seconds` secondes) ; la connexion Gateway sert uniquement à afficher sa présence en ligne.
