@@ -41,6 +41,8 @@ Au premier lancement, `config.json` est créé automatiquement à partir de vale
 | `discord.bot_token` | Token du bot |
 | `discord.channel_id` | ID du channel de destination |
 | `discord.test_channel_id` | Channel optionnel pour les aperçus/test ; vide = channel principal |
+| `discord.command_poll_seconds` | Fréquence (secondes) de lecture des commandes `!rss` pendant la surveillance (défaut 5) |
+| `discord.command_user_ids` | Liste optionnelle d'IDs utilisateurs autorisés à utiliser `!rss` ; vide = tout membre non-bot du channel |
 | `poll_interval_minutes` | Intervalle entre deux captures (minutes, accepte les décimales, min. 0.1) |
 | `send_existing_on_first_run` | Si `false` (défaut), la première capture sert de référence : les éléments existants sont enregistrés mais pas envoyés |
 | `request_timeout_seconds` | Délai maximum d'une requête HTTP |
@@ -108,6 +110,26 @@ Exemple de tâche cron toutes les 15 minutes :
 - **Image** : l'affiche est envoyée dans `image` (grande image pleine largeur de l'embed) et non plus en `thumbnail` (petite vignette).
 - **Pied de page** : nom du flux + date de publication.
 - Les flux hors format Letterboxd gardent leur titre d'origine et leur résumé en grand.
+
+## Commandes Discord
+
+En mode surveillance (`--daemon` ou menu 2), le bot lit régulièrement le channel principal et répond aux commandes envoyées par les membres (messages de bots ignorés) :
+
+```text
+!rss list
+!rss add <url> [personne] [nom]
+!rss remove <numéro|url|personne>
+!rss help
+```
+
+- `!rss list` affiche les flux numérotés avec leur nom, la personne associée, l'état actif/inactif et l'URL.
+- `!rss add` vérifie d'abord que l'URL est un flux RSS/Atom valide avant de l'ajouter. Sans personne, le pseudo Letterboxd (ou le domaine) est utilisé ; sans nom, `Letterboxd` pour une URL Letterboxd, sinon le domaine. Le nouveau flux est pris en compte à la capture suivante.
+- `!rss remove` accepte le numéro affiché par `!rss list`, l'URL exacte, ou le nom/la personne s'il est unique.
+- Les commandes sont aussi disponibles en français (`liste`, `ajouter`, `supprimer`, `aide`).
+- Le bot a besoin des permissions **View Channel** et **Read Message History** dans le channel pour lire les commandes, en plus de **Send Messages** pour répondre.
+- Lecture ponctuelle sans lancer la surveillance : `python3 rss_discord_bot.py --poll-commands`.
+- Le premier passage après démarrage initialise un curseur sur le dernier message du channel : l'historique n'est pas rejoué. Chaque message n'est traité qu'une fois.
+- Pour restreindre l'usage à certains comptes : renseigner `discord.command_user_ids` (liste d'IDs numériques Discord). Vide par défaut = tout membre non-bot du channel.
 
 ## Mode test
 

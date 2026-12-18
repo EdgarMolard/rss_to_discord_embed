@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
 import requests
@@ -42,11 +44,21 @@ SEEN_LIMIT = 1000
 EMBEDS_PER_MESSAGE = 10
 MAX_EMBED_CHARS = 5500
 
+COMMAND_HELP = (
+    "**Commandes RSS**\n"
+    "`!rss list` — afficher les flux surveillés\n"
+    "`!rss add <url> [personne] [nom]` — ajouter un flux (vérifié avant ajout)\n"
+    "`!rss remove <numéro|url|personne>` — supprimer un flux\n"
+    "`!rss help` — afficher cette aide"
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "discord": {
         "bot_token": "",
         "channel_id": "",
         "test_channel_id": "",
+        "command_poll_seconds": 5,
+        "command_user_ids": [],
     },
     "poll_interval_minutes": 15,
     "send_existing_on_first_run": False,
@@ -452,12 +464,11 @@ class DiscordNotifier:
             parsed = {"message": str(parsed)[:300]}
         return response.status_code, parsed
 
-    def send_embeds(self, embeds: list[dict[str, Any]]) -> bool:
+    def _post_payload(self, payload: dict[str, Any]) -> bool:
         if not self.configured:
             log.error("Discord n'est pas configuré (token ou channel_id manquant).")
             return False
         url = f"{DISCORD_API}/channels/{self.channel_id}/messages"
-        payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
         for attempt in range(1, 4):
             try:
                 status, data = self._post_json(url, payload)
@@ -491,6 +502,56 @@ class DiscordNotifier:
                 return False
             time.sleep(2 * attempt)
         return False
+
+    def send_embeds(self, embeds: list[dict[str, Any]]) -> bool:
+        return self._post_payload(
+            {"embeds": embeds, "allowed_mentions": {"parse": []}}
+        )
+
+    def send_message(self, content: str) -> bool:
+        return self._post_payload(
+            {
+                "content": truncate(content, 2000),
+                "allowed_mentions": {"parse": []},
+            }
+        )
+
+    def fetch_messages(self, after: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Récupère les messages du channel (pour lire les commandes !rss)."""
+        if not self.configured:
+            raise OSError("Discord n'est pas configuré.")
+        url = f"{DISCORD_API}/channels/{self.channel_id}/messages"
+        params: dict[str, Any] = {"limit": max(1, min(limit, 100))}
+        if after:
+            params["after"] = after
+        headers = {"Authorization": f"Bot {self.token}"}
+        for _ in range(3):
+            try:
+                response = self.session.get(
+                    url, headers=headers, params=params, timeout=self.timeout
+                )
+            except requests.RequestException as exc:
+                raise OSError(f"requests : {exc}") from exc
+            if response.status_code == 429:
+                try:
+                    wait = float(response.json().get("retry_after", 2))
+                except (ValueError, AttributeError):
+                    wait = 2.0
+                time.sleep(min(wait + 0.5, 30.0))
+                continue
+            if response.ok:
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise OSError(f"réponse JSON invalide : {exc}") from exc
+                return data if isinstance(data, list) else []
+            detail = ""
+            try:
+                detail = str(response.json().get("message", ""))
+            except (ValueError, AttributeError):
+                detail = response.text[:200]
+            raise OSError(f"HTTP {response.status_code} : {detail}")
+        raise OSError("limite de débit Discord persistante.")
 
     def build_embed(self, feed: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
         feed_name = str(feed.get("name") or "").strip()
@@ -784,6 +845,208 @@ def preview_send(
     return total_sent, errors
 
 
+# ---------------------------------------------------------------------------
+# Commandes Discord (!rss ...)
+# ---------------------------------------------------------------------------
+
+
+LETTERBOXD_URL_RE = re.compile(
+    r"^https?://(?:www\.)?letterboxd\.com/([^/?#]+)/rss/?$", re.IGNORECASE
+)
+
+
+def derive_feed_identity(url: str) -> tuple[str, str]:
+    """Déduit (nom du flux, personne par défaut) à partir de l'URL."""
+    match = LETTERBOXD_URL_RE.match(url)
+    if match:
+        return "Letterboxd", match.group(1)
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    fallback = host or "Flux RSS"
+    return fallback, fallback
+
+
+def format_feed_list(feeds: list[dict[str, Any]]) -> str:
+    if not feeds:
+        return "Aucun flux RSS configuré."
+    lines = [f"**Flux RSS surveillés ({len(feeds)})**"]
+    for index, feed in enumerate(feeds, start=1):
+        active = "✅ actif" if feed.get("enabled", True) else "⏸️ inactif"
+        person = feed.get("person") or feed.get("name") or "?"
+        lines.append(
+            f"`{index}.` **{feed['name']}** — {person} — {active}\n{feed['url']}"
+        )
+    return "\n".join(lines)
+
+
+def handle_rss_command(
+    content: str,
+    config: dict[str, Any],
+    config_path: Path,
+    state: dict[str, Any] | None = None,
+) -> str:
+    """Traite une commande !rss et renvoie le texte de réponse (vide = rien)."""
+    try:
+        parts = shlex.split(content)
+    except ValueError:
+        parts = content.split()
+    if not parts or parts[0].lower() != "!rss":
+        return ""
+    if len(parts) == 1 or parts[1].lower() in ("help", "aide", "?"):
+        return COMMAND_HELP
+
+    action = parts[1].lower()
+    args = parts[2:]
+    feeds = config.setdefault("feeds", [])
+
+    if action in ("list", "liste", "afficher", "show", "ls"):
+        return format_feed_list(feeds)
+
+    if action in ("add", "ajouter", "ajout"):
+        if not args:
+            return "Usage : `!rss add <url> [personne] [nom]`"
+        url = args[0].strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return "URL invalide : elle doit commencer par http:// ou https://."
+        if any(feed["url"].rstrip("/").lower() == url.rstrip("/").lower() for feed in feeds):
+            return f"Ce flux est déjà surveillé : {url}"
+        default_name, default_person = derive_feed_identity(url)
+        person = args[1].strip() if len(args) > 1 else default_person
+        name = " ".join(args[2:]).strip() if len(args) > 2 else default_name
+        timeout = int(config.get("request_timeout_seconds", 20))
+        try:
+            items = parse_feed(fetch_feed(url, timeout))
+        except FeedError as exc:
+            return f"Impossible d'ajouter le flux : {exc}"
+        feeds.append(
+            {
+                "name": name or default_name,
+                "person": person or default_person,
+                "url": url,
+                "enabled": True,
+            }
+        )
+        save_config(config_path, config)
+        return (
+            f"Flux ajouté : **{name}** pour **{person}** — {url}\n"
+            f"{len(items)} élément(s) actuellement dans le flux."
+        )
+
+    if action in ("remove", "supprimer", "rm", "del", "delete"):
+        if not args:
+            return "Usage : `!rss remove <numéro|url|personne>`"
+        target = " ".join(args).strip()
+        position: int | None = None
+        if target.isdigit():
+            position = int(target) - 1
+        else:
+            matches = []
+            normalized = target.rstrip("/").lower()
+            for index, feed in enumerate(feeds):
+                if (
+                    feed["url"].rstrip("/").lower() == normalized
+                    or str(feed.get("person", "")).strip().lower() == target.lower()
+                    or str(feed.get("name", "")).strip().lower() == target.lower()
+                ):
+                    matches.append(index)
+            if len(matches) == 1:
+                position = matches[0]
+            elif len(matches) > 1:
+                return "Plusieurs flux correspondent ; précise le numéro ou l'URL."
+        if position is None or not (0 <= position < len(feeds)):
+            return "Flux introuvable. Utilise `!rss list` pour voir les numéros."
+        removed = feeds.pop(position)
+        if state is not None:
+            state.get("feeds", {}).pop(removed["url"], None)
+        save_config(config_path, config)
+        return (
+            f"Flux supprimé : **{removed['name']}** ({removed.get('person', '?')}) — "
+            f"{removed['url']}"
+        )
+
+    return "Commande inconnue.\n\n" + COMMAND_HELP
+
+
+def poll_commands(config_path: Path, notifier: DiscordNotifier | None = None) -> int:
+    """Lit les nouveaux messages du channel et exécute les commandes !rss.
+
+    Le curseur `state["discord"]["last_command_message_id"]` évite de traiter
+    deux fois le même message. Au premier appel, le curseur est initialisé sur
+    le dernier message existant pour ignorer l'historique.
+    """
+    config = load_config(config_path)
+    state_path = resolve_path(config.get("state_file", "state.json"), config_path)
+    state = load_state(state_path)
+    if notifier is None:
+        notifier = make_notifier(config)
+    if not notifier.configured:
+        return 0
+
+    command_state = state.setdefault("discord", {})
+    last_id = str(command_state.get("last_command_message_id") or "").strip()
+    if not last_id:
+        try:
+            latest = notifier.fetch_messages(limit=1)
+        except OSError as exc:
+            log.warning("Commandes Discord : lecture impossible (%s).", exc)
+            return 0
+        last_id = str(latest[0].get("id")) if latest else "0"
+        command_state["last_command_message_id"] = last_id
+        state["discord"] = command_state
+        atomic_write_json(state_path, state)
+        log.info("Commandes Discord : curseur initialisé (%s).", last_id)
+        return 0
+
+    discord_cfg = config.get("discord", {})
+    allowed_raw = discord_cfg.get("command_user_ids") or []
+    if isinstance(allowed_raw, str):
+        allowed = {allowed_raw.strip()} if allowed_raw.strip() else set()
+    else:
+        allowed = {str(value).strip() for value in allowed_raw if str(value).strip()}
+
+    handled = 0
+    processed_max = int(last_id) if last_id.isdigit() else 0
+    for _ in range(10):  # au plus 10 lots de 50 messages par appel
+        try:
+            messages = notifier.fetch_messages(after=last_id, limit=50)
+        except OSError as exc:
+            log.warning("Commandes Discord : lecture impossible (%s).", exc)
+            break
+        if not messages:
+            break
+        messages = sorted(messages, key=lambda msg: int(msg.get("id", "0") or 0))
+        for message in messages:
+            message_id = str(message.get("id", "0"))
+            if message_id.isdigit():
+                processed_max = max(processed_max, int(message_id))
+            author = message.get("author") or {}
+            if author.get("bot"):
+                continue
+            author_id = str(author.get("id", ""))
+            if allowed and author_id not in allowed:
+                continue
+            content = str(message.get("content") or "").strip()
+            if not re.match(r"^!rss(?:\s|$)", content, re.IGNORECASE):
+                continue
+            log.info(
+                "Commande Discord de %s : %s",
+                author.get("username") or author_id,
+                content,
+            )
+            reply = handle_rss_command(content, config, config_path, state)
+            if reply:
+                notifier.send_message(reply)
+                handled += 1
+        last_id = str(processed_max)
+        command_state = state.setdefault("discord", {})
+        command_state["last_command_message_id"] = last_id
+        atomic_write_json(state_path, state)
+        if len(messages) < 50:
+            break
+    return handled
+
+
 def watch_loop(config_path: Path) -> None:
     log.info("Surveillance démarrée. Ctrl+C pour revenir au menu.")
     try:
@@ -796,12 +1059,28 @@ def watch_loop(config_path: Path) -> None:
 
             interval = max(float(config.get("poll_interval_minutes", 15)), 0.1)
             next_run = datetime.now().astimezone() + timedelta(minutes=interval)
+            poll_seconds = max(
+                float(config.get("discord", {}).get("command_poll_seconds", 5)), 1.0
+            )
+            commands_enabled = bool(notifier.configured)
             log.info(
-                "Prochaine capture à %s (dans %.1f min).",
+                "Prochaine capture à %s (dans %.1f min)%s.",
                 next_run.strftime("%H:%M:%S"),
                 interval,
+                f" ; commandes Discord vérifiées toutes les {poll_seconds:g} s"
+                if commands_enabled
+                else "",
             )
-            time.sleep(interval * 60)
+            deadline = time.monotonic() + interval * 60
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll_seconds, remaining))
+                try:
+                    poll_commands(config_path)
+                except Exception:  # ne jamais interrompre la surveillance
+                    log.exception("Erreur pendant le traitement des commandes Discord.")
     except KeyboardInterrupt:
         print("\nSurveillance arrêtée.")
 
@@ -1163,6 +1442,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list-feeds", action="store_true", help="lister les flux")
     parser.add_argument(
+        "--poll-commands",
+        action="store_true",
+        help="lire et traiter une fois les commandes !rss du channel",
+    )
+    parser.add_argument(
         "--test-discord", action="store_true", help="envoyer un message de test"
     )
     parser.add_argument(
@@ -1231,6 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
             print("Discord n'est pas configuré (token ou channel_id).", file=sys.stderr)
             return 2
         return 0 if notifier.send_test() else 1
+
+    if args.poll_commands:
+        handled = poll_commands(config_path, notifier)
+        print(f"Commandes Discord traitées : {handled}.")
+        return 0
 
     if args.preview is not None:
         if args.preview < 1:
