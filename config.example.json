@@ -3,6 +3,7 @@
     "bot_token": "VOTRE_TOKEN_DE_BOT",
     "channel_id": "123456789012345678",
     "test_channel_id": "",
+    "status_text": "!rss help",
     "command_poll_seconds": 5,
     "command_user_ids": []
   },

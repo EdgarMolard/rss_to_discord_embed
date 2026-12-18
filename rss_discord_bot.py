@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -46,10 +47,25 @@ MAX_EMBED_CHARS = 5500
 
 COMMAND_HELP = (
     "**Commandes RSS**\n"
-    "`!rss list` — afficher les flux surveillés\n"
-    "`!rss add <url> [personne] [nom]` — ajouter un flux (vérifié avant ajout)\n"
-    "`!rss remove <numéro|url|personne>` — supprimer un flux\n"
-    "`!rss help` — afficher cette aide"
+    "\n"
+    "`!rss list`\n"
+    "Affiche les flux surveillés : numéro, nom, personne associée, statut (actif/inactif) et URL.\n"
+    "\n"
+    "`!rss add <url> [personne] [nom]`\n"
+    "Ajoute un flux après avoir vérifié que l'URL est un RSS/Atom valide. "
+    "`personne` est le pseudo/prénom affiché en auteur des embeds "
+    "(par défaut : pseudo Letterboxd ou domaine) ; `nom` est le nom du flux "
+    "(par défaut : `Letterboxd` pour une URL Letterboxd, sinon le domaine).\n"
+    "Exemple : `!rss add https://letterboxd.com/marypatoe/rss/ Mary`\n"
+    "\n"
+    "`!rss remove <numéro|url|personne>`\n"
+    "Supprime un flux par son numéro de la liste, son URL exacte, ou son nom/sa personne s'il est unique.\n"
+    "Exemple : `!rss remove 2`\n"
+    "\n"
+    "`!rss help`\n"
+    "Affiche cette aide.\n"
+    "\n"
+    "Alias français acceptés : `liste`, `ajouter`, `supprimer`, `aide`."
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -57,6 +73,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bot_token": "",
         "channel_id": "",
         "test_channel_id": "",
+        "status_text": "!rss help",
         "command_poll_seconds": 5,
         "command_user_ids": [],
     },
@@ -1047,8 +1064,144 @@ def poll_commands(config_path: Path, notifier: DiscordNotifier | None = None) ->
     return handled
 
 
+def presence_worker(config_path: Path, stop_event: threading.Event) -> None:
+    """Maintient une connexion Gateway uniquement pour la présence du bot.
+
+    Aucun événement n'est traité ici (intents = 0) : les commandes restent
+    lues via l'API REST. La connexion sert à afficher le bot en ligne avec
+    l'activité « !rss help » (configurable via discord.status_text).
+    """
+    try:
+        import websocket  # paquet websocket-client
+    except ImportError:
+        log.warning(
+            "websocket-client absent : le bot ne se connectera pas au gateway "
+            "(statut en ligne désactivé). Installez requirements.txt."
+        )
+        return
+
+    gateway_url = "wss://gateway.discord.gg/?v=10&encoding=json"
+    backoff = 2.0
+    while not stop_event.is_set():
+        config = load_config(config_path)
+        discord_cfg = config.get("discord", {})
+        token = (
+            os.environ.get("DISCORD_BOT_TOKEN")
+            or str(discord_cfg.get("bot_token", ""))
+        ).strip()
+        if not token:
+            stop_event.wait(5.0)
+            continue
+        if token.lower().startswith("bot "):
+            token = token[4:].strip()
+        status_text = str(discord_cfg.get("status_text", "!rss help") or "").strip()
+        activities = (
+            [{"name": status_text, "type": 0}] if status_text else []  # 0 = Playing
+        )
+        presence = {
+            "since": 0,
+            "activities": activities,
+            "status": "online",
+            "afk": False,
+        }
+
+        ws = None
+        try:
+            ws = websocket.create_connection(gateway_url, timeout=15)
+            hello = json.loads(ws.recv())
+            if hello.get("op") != 10:
+                raise OSError(f"Hello inattendu (op {hello.get('op')})")
+            interval = max(
+                float(hello.get("d", {}).get("heartbeat_interval", 41250)) / 1000.0,
+                5.0,
+            )
+            ws.send(
+                json.dumps(
+                    {
+                        "op": 2,  # Identify
+                        "d": {
+                            "token": token,
+                            "intents": 0,
+                            "properties": {
+                                "os": "linux",
+                                "browser": "rss_discord_bot",
+                                "device": "rss_discord_bot",
+                            },
+                            "presence": presence,
+                        },
+                    }
+                )
+            )
+            seq: int | None = None
+            last_heartbeat = time.monotonic()
+            ws.settimeout(1.0)
+            backoff = 2.0
+            while not stop_event.is_set():
+                now = time.monotonic()
+                if now - last_heartbeat >= interval:
+                    ws.send(json.dumps({"op": 1, "d": seq}))
+                    last_heartbeat = now
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw:
+                    raise OSError("connexion fermée par le gateway")
+                payload = json.loads(raw)
+                op = payload.get("op")
+                if isinstance(payload.get("s"), int):
+                    seq = payload["s"]
+                if op == 1:  # Heartbeat demandé par le serveur
+                    ws.send(json.dumps({"op": 1, "d": seq}))
+                elif op == 7:  # Reconnect
+                    log.warning("Gateway Discord : reconnexion demandée.")
+                    break
+                elif op == 9:  # Invalid Session
+                    log.warning("Gateway Discord : session invalide, reconnexion.")
+                    stop_event.wait(2.0)
+                    break
+                elif op == 0 and payload.get("t") == "READY":
+                    user = (payload.get("d") or {}).get("user") or {}
+                    log.info(
+                        "Bot connecté à Discord (gateway) : %s — statut « %s ».",
+                        user.get("username", "?"),
+                        status_text or "sans activité",
+                    )
+                    # (Re)pousse explicitement la présence après READY.
+                    ws.send(
+                        json.dumps(
+                            {
+                                "op": 3,  # Presence Update
+                                "d": presence,
+                            }
+                        )
+                    )
+        except Exception as exc:
+            if not stop_event.is_set():
+                log.warning(
+                    "Gateway Discord : %s (nouvel essai dans %.0f s).", exc, backoff
+                )
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        if not stop_event.is_set():
+            stop_event.wait(backoff)
+            backoff = min(backoff * 1.6, 30.0)
+
+
 def watch_loop(config_path: Path) -> None:
     log.info("Surveillance démarrée. Ctrl+C pour revenir au menu.")
+    stop_event = threading.Event()
+    presence_thread = threading.Thread(
+        target=presence_worker,
+        args=(config_path, stop_event),
+        name="discord-presence",
+        daemon=True,
+    )
+    presence_thread.start()
     try:
         while True:
             config = load_config(config_path)
@@ -1083,6 +1236,9 @@ def watch_loop(config_path: Path) -> None:
                     log.exception("Erreur pendant le traitement des commandes Discord.")
     except KeyboardInterrupt:
         print("\nSurveillance arrêtée.")
+    finally:
+        stop_event.set()
+        presence_thread.join(timeout=3)
 
 
 def now_iso() -> str:

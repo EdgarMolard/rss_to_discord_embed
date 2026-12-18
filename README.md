@@ -13,10 +13,11 @@ Petit programme en ligne de commande qui :
 ## Prérequis
 
 - Python 3.10 ou plus récent.
-- Le paquet `requests` (déjà présent sur cette machine ; sinon `pip install -r requirements.txt`).
+- Les paquets de `requirements.txt` : `requests` et `websocket-client`
+  (`pip install -r requirements.txt`).
 - Un bot Discord avec accès au channel cible.
 
-Aucun autre paquet n'est nécessaire : le parsing RSS/Atom utilise la bibliothèque standard, et l'envoi passe directement par l'API REST de Discord (pas de passerelle temps réel, le bot n'a pas besoin de rester « en ligne »).
+Le parsing RSS/Atom utilise la bibliothèque standard. L'envoi des messages et la lecture des commandes passent par l'API REST de Discord ; `websocket-client` sert uniquement à maintenir une connexion Gateway légère pour que le bot apparaisse **en ligne** avec le statut `!rss help` (configurable). Les commandes restent lues par polling REST : aucun intent privilégié `Message Content` n'est nécessaire.
 
 ## 1. Créer le bot Discord
 
@@ -41,6 +42,7 @@ Au premier lancement, `config.json` est créé automatiquement à partir de vale
 | `discord.bot_token` | Token du bot |
 | `discord.channel_id` | ID du channel de destination |
 | `discord.test_channel_id` | Channel optionnel pour les aperçus/test ; vide = channel principal |
+| `discord.status_text` | Activité affichée pour le bot en ligne (défaut `!rss help`) |
 | `discord.command_poll_seconds` | Fréquence (secondes) de lecture des commandes `!rss` pendant la surveillance (défaut 5) |
 | `discord.command_user_ids` | Liste optionnelle d'IDs utilisateurs autorisés à utiliser `!rss` ; vide = tout membre non-bot du channel |
 | `poll_interval_minutes` | Intervalle entre deux captures (minutes, accepte les décimales, min. 0.1) |
@@ -113,7 +115,7 @@ Exemple de tâche cron toutes les 15 minutes :
 
 ## Commandes Discord
 
-En mode surveillance (`--daemon` ou menu 2), le bot lit régulièrement le channel principal et répond aux commandes envoyées par les membres (messages de bots ignorés) :
+En mode surveillance (`--daemon` ou menu 2), le bot se connecte au Gateway Discord pour apparaître en ligne avec l'activité `!rss help`, lit régulièrement le channel principal via REST et répond aux commandes envoyées par les membres (messages de bots ignorés) :
 
 ```text
 !rss list
@@ -122,6 +124,7 @@ En mode surveillance (`--daemon` ou menu 2), le bot lit régulièrement le chann
 !rss help
 ```
 
+- `!rss help` affiche le détail de chaque commande, ses arguments, ses exemples et les alias.
 - `!rss list` affiche les flux numérotés avec leur nom, la personne associée, l'état actif/inactif et l'URL.
 - `!rss add` vérifie d'abord que l'URL est un flux RSS/Atom valide avant de l'ajouter. Sans personne, le pseudo Letterboxd (ou le domaine) est utilisé ; sans nom, `Letterboxd` pour une URL Letterboxd, sinon le domaine. Le nouveau flux est pris en compte à la capture suivante.
 - `!rss remove` accepte le numéro affiché par `!rss list`, l'URL exacte, ou le nom/la personne s'il est unique.
